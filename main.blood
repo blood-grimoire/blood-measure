@@ -1,0 +1,177 @@
+namespace blood_measure
+
+// Blood Measure — a resource-limit measurer written in Blood, of the
+// blood-grimoire house. The third spell of the Communion writing: it teaches
+// the client side of the COM-06 resource-limit gate — count exactly, digest
+// exactly, and say the exact byte where a limit broke.
+//
+// Stdio-only by construction: main declares no Fs, Env or Net service, so
+// the compiler proves this tool cannot read files, read the environment, or
+// phone home. It measures what it is fed; it fetches nothing.
+//
+// Protocol (stdin):
+//   first line:  "LIMIT <max-bytes>"   (a trailing carriage return is ok)
+//   rest:        the payload, counted as raw bytes (binary is welcome)
+// Verdicts:
+//   "MEASURED bytes=<b> lines=<l> fnv1a64=<d>"                    exit 0
+//   "EXCEEDED limit=<max> at_byte=<max+1> bytes=<b> lines=<l>
+//    fnv1a64=<d>"                                                 exit 1
+//   "MEASURE_ERROR"  (missing or malformed LIMIT line)            exit 2
+//
+// Lines are counted as newline bytes, plus one when the payload is
+// non-empty and does not end with a newline. The digest is FNV-1a 64 over
+// the payload bytes — the court's standard checksum (Mark of Blood), a
+// checksum and not a cryptographic hash. The counts and the digest cover
+// the whole payload the spell was fed; at_byte names the first byte past
+// the limit, the point where a streaming host would have stopped.
+//
+// Honest limit: the spell holds the whole input in memory. It measures
+// records, not endless streams.
+
+@overflow(wrap)
+pub fn fnv1a64(data: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * 1099511628211
+        i = i + 1
+    }
+    h
+}
+
+pub fn count_lines(data: Vec<u8>) -> u64 {
+    if data.len() == 0 { return 0 }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == 10 { n = n + 1 }
+        i = i + 1
+    }
+    if data[data.len() - 1] != 10 { n = n + 1 }
+    n
+}
+
+// A non-empty run of decimal digits that fits in u64: (ok, value).
+priv fn parse_limit(s: str) -> (bool, u64) {
+    if s.len() == 0 { return (false, 0) }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return (false, 0) }
+        let d = (b - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return (false, 0) }
+        v = v * 10 + d
+        i = i + 1
+    }
+    (true, v)
+}
+
+pub fn run(data: Vec<u8>) -> (str, u8) {
+    // The limit line ends at the first newline; no newline means the whole
+    // input is the limit line and the payload is empty.
+    let nl = data.len()
+    let found = false
+    let i: u64 = 0
+    while i < data.len() && !found {
+        if data[i] == 10 {
+            nl = i
+            found = true
+        }
+        i = i + 1
+    }
+    let line_end = if nl > 0 && data[nl - 1] == 13 { nl - 1 } else { nl }
+    let line = std.bytes.to_str(data[0..line_end]) ?? ""
+    if !line.starts_with("LIMIT ") {
+        return ("MEASURE_ERROR\n", 2)
+    }
+    let (ok, limit) = parse_limit(line[6..line.len()])
+    if !ok {
+        return ("MEASURE_ERROR\n", 2)
+    }
+    let payload: Vec<u8> = []
+    if found {
+        let j: u64 = nl + 1
+        while j < data.len() {
+            payload.push(data[j])
+            j = j + 1
+        }
+    }
+    let bytes = payload.len()
+    let lines = count_lines(payload)
+    let digest = fnv1a64(payload)
+    if bytes <= limit {
+        ("MEASURED bytes=$bytes lines=$lines fnv1a64=$digest\n", 0)
+    } else {
+        ("EXCEEDED limit=$limit at_byte=${limit + 1} bytes=$bytes lines=$lines fnv1a64=$digest\n", 1)
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let (out, code) = run(std.bytes.Bytes.into_vec(move raw))
+        std.sys.Stdio.write_out(out)?
+        code
+    }
+}
+
+test "fnv1a64 known vectors" {
+    assert fnv1a64(std.bytes.of_str("")) == 14695981039346656037
+    assert fnv1a64(std.bytes.of_str("a")) == 12638187200555641996
+    assert fnv1a64(std.bytes.of_str("hello\n")) == 12230792304413059251
+}
+
+test "line counting" {
+    assert count_lines(std.bytes.of_str("")) == 0
+    assert count_lines(std.bytes.of_str("hello\n")) == 1
+    assert count_lines(std.bytes.of_str("abc")) == 1
+    assert count_lines(std.bytes.of_str("a\nb\nc")) == 3
+    assert count_lines(std.bytes.of_str("\n\n")) == 2
+}
+
+test "a measured payload" {
+    let (out, code) = run(std.bytes.of_str("LIMIT 100\nhello\n"))
+    assert code == 0
+    assert out == "MEASURED bytes=6 lines=1 fnv1a64=12230792304413059251\n"
+}
+
+test "exactly at the limit is within it" {
+    let (out, code) = run(std.bytes.of_str("LIMIT 6\nhello\n"))
+    assert code == 0
+    assert out.starts_with("MEASURED")
+}
+
+test "past the limit names the first byte over" {
+    let (out, code) = run(std.bytes.of_str("LIMIT 5\nhello\n"))
+    assert code == 1
+    assert out == "EXCEEDED limit=5 at_byte=6 bytes=6 lines=1 fnv1a64=12230792304413059251\n"
+}
+
+test "an empty payload measures zero" {
+    let (out, code) = run(std.bytes.of_str("LIMIT 0\n"))
+    assert code == 0
+    assert out == "MEASURED bytes=0 lines=0 fnv1a64=14695981039346656037\n"
+    let (out2, code2) = run(std.bytes.of_str("LIMIT 0\nx"))
+    assert code2 == 1
+    assert out2.starts_with("EXCEEDED limit=0 at_byte=1 bytes=1 lines=1")
+}
+
+test "a crlf limit line is accepted" {
+    let (out, code) = run(std.bytes.of_str("LIMIT 10\r\nabc\n"))
+    assert code == 0
+    assert out.starts_with("MEASURED bytes=4 lines=1")
+}
+
+test "malformed limit lines are errors" {
+    let (o1, c1) = run(std.bytes.of_str(""))
+    assert c1 == 2 && o1 == "MEASURE_ERROR\n"
+    let (_o2, c2) = run(std.bytes.of_str("LIMIT\nabc"))
+    assert c2 == 2
+    let (_o3, c3) = run(std.bytes.of_str("LIMIT abc\nxyz"))
+    assert c3 == 2
+    let (_o4, c4) = run(std.bytes.of_str("LIMIT 18446744073709551616\nx"))
+    assert c4 == 2
+    let (_o5, c5) = run(std.bytes.of_str("LIMIT 18446744073709551615\nx"))
+    assert c5 == 0
+}

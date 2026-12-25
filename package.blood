@@ -1,0 +1,5 @@
+Package {
+    name: "blood-measure"
+    version: "0.1.0"
+    entry: "blood_measure.main"
+}

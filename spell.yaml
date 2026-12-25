@@ -1,0 +1,34 @@
+name: blood-measure
+version: 0.1.0
+status: cast
+purpose: Measure a byte payload against a declared limit and report exact byte count, line count, and digest, naming the first byte past the limit.
+stance: jailed
+capabilities:
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: std.sys.Stdio only
+  enforced: the Blood compiler's capability jail — no Fs, Env, or Net service is declared or provided, so the binary cannot read files, read the environment, or open a socket
+prohibited:
+  - network
+  - filesystem
+  - environment
+  - signing
+  - transaction_submission
+deterministic: true
+inputs:
+  stdin: bytes — a "LIMIT <max-bytes>" first line, then the payload as raw bytes
+outputs:
+  stdout: one verdict line (MEASURED, EXCEEDED with at_byte, or MEASURE_ERROR)
+  exit_code: 0 within the limit, 1 past the limit, 2 on a malformed limit line
+limits:
+  input_bytes: bounded by memory; the whole input is held in memory
+  execution_ms: unbounded by the spell
+verification:
+  unit_tests: { required: true, result: "pass, 8 of 8" }
+  negative_tests: { required: true, result: "pass, empty input, a bare LIMIT, a non-numeric limit, and a limit above u64 max each earn MEASURE_ERROR with exit 2" }
+  property_tests: { required: true, result: "pass, FNV-1a 64 known vectors and line-count edges pinned in the unit tests and the corpus" }
+  independent_implementation: { required: true, result: "pass, measure.py agrees byte for byte on stdout and exit code over 20 cases including binary payloads and the exact-limit boundary" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-06]
+  gates_passed: none — the COM battery stands 0/12
